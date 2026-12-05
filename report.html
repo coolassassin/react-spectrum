@@ -1,0 +1,403 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RAC Table Cell Hooks</title>
+<style>
+/* Layout: one reading column; stage-colored bars share one scale per metric row */
+:root {
+  --bg: #f5f6f8;
+  --surface: #ffffff;
+  --fg: #15181d;
+  --muted: #5a6270;
+  --line: #dde1e7;
+  --s0: #a3abb8;   /* main */
+  --s1: #9cc3f5;   /* stage 1 */
+  --s2: #4f8fe6;   /* stage 2 */
+  --s3: #1b4fae;   /* stage 3 */
+  --good: #0f7a46;
+  --good-bg: #e2f3e9;
+  --warn: #8a5a00;
+  --warn-bg: #fbf0d9;
+  --code-bg: #eef1f5;
+  --font-body: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif;
+  --font-mono: ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #0e1115; --surface: #161a20; --fg: #e6e9ee; --muted: #98a1af; --line: #2a3039;
+    --s0: #5c6573; --s1: #3d6aa6; --s2: #5b9cf0; --s3: #a9cdff;
+    --good: #4cc38a; --good-bg: #142c1e; --warn: #e6b155; --warn-bg: #2e2412; --code-bg: #1e242c;
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #0e1115; --surface: #161a20; --fg: #e6e9ee; --muted: #98a1af; --line: #2a3039;
+  --s0: #5c6573; --s1: #3d6aa6; --s2: #5b9cf0; --s3: #a9cdff;
+  --good: #4cc38a; --good-bg: #142c1e; --warn: #e6b155; --warn-bg: #2e2412; --code-bg: #1e242c;
+  color-scheme: dark;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; }
+body { background: var(--bg); color: var(--fg); font-family: var(--font-body); font-size: 15px; line-height: 1.6; }
+.wrap {
+  max-width: 960px; margin: 0 auto;
+  padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
+  padding-block: 40px 72px;
+  display: grid; gap: 44px;
+}
+h1, h2, h3 { margin: 0; line-height: 1.2; text-wrap: balance; letter-spacing: -0.01em; }
+h1 { font-size: 2rem; font-weight: 700; }
+h2 { font-size: 1.35rem; font-weight: 650; }
+h3 { font-size: 1.02rem; font-weight: 650; }
+p { margin: 0; max-width: 70ch; }
+section { display: grid; gap: 14px; min-width: 0; }
+.eyebrow { font-family: var(--font-mono); font-size: 12px; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
+.lede { color: var(--muted); font-size: 1.05rem; }
+code { font-family: var(--font-mono); font-size: .87em; background: var(--code-bg); padding: 1px 5px; border-radius: 4px; }
+pre { font-family: var(--font-mono); font-size: 13px; background: var(--code-bg); padding: 14px 16px; border-radius: 8px; overflow-x: auto; margin: 0; line-height: 1.5; }
+ul { margin: 0; padding-left: 20px; display: grid; gap: 6px; max-width: 74ch; }
+.num { font-variant-numeric: tabular-nums; }
+
+.headline { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; }
+.stat { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 16px; display: grid; gap: 4px; align-content: start; }
+.stat .big { font-size: 1.9rem; font-weight: 700; font-variant-numeric: tabular-nums; color: var(--good); line-height: 1.15; }
+.stat .lbl { font-size: 13px; color: var(--muted); }
+
+.stages { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 12px; }
+.stage { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 16px; display: grid; gap: 8px; align-content: start; border-top: 4px solid var(--c); }
+.stage .tag { font-family: var(--font-mono); font-size: 12px; color: var(--muted); }
+.stage .hooks { font-size: 1.4rem; font-weight: 700; font-variant-numeric: tabular-nums; }
+.stage ul { font-size: 14px; }
+
+.legend { display: flex; gap: 16px; flex-wrap: wrap; font-size: 13px; color: var(--muted); }
+.legend span { display: inline-flex; align-items: center; gap: 6px; }
+.sw { width: 12px; height: 12px; border-radius: 3px; display: inline-block; background: var(--c); }
+
+.card { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 18px; display: grid; gap: 16px; min-width: 0; }
+.card header { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; flex-wrap: wrap; }
+.card header .meta { font-family: var(--font-mono); font-size: 12px; color: var(--muted); }
+
+.metric { display: grid; grid-template-columns: 170px minmax(0, 1fr); gap: 12px; align-items: start; }
+.metric .name { font-size: 13px; color: var(--muted); padding-top: 1px; }
+.bars { display: grid; gap: 4px; padding-right: 150px; min-width: 0; }
+.bar { height: 13px; border-radius: 3px; position: relative; min-width: 2px; background: var(--c); }
+.bar span { position: absolute; left: calc(100% + 8px); top: -3px; font-family: var(--font-mono); font-size: 11.5px; color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.bar span b { font-weight: 600; color: var(--good); }
+
+.stack { display: grid; gap: 10px; }
+.stackrow { display: grid; grid-template-columns: 90px minmax(0, 1fr) 44px; gap: 10px; align-items: center; }
+.stackrow .lbl { font-size: 13px; color: var(--muted); }
+.stackbar { display: flex; height: 22px; border-radius: 4px; overflow: hidden; background: var(--code-bg); }
+.stackbar i { display: block; height: 100%; border-right: 1px solid var(--surface); }
+.stackrow .tot { font-family: var(--font-mono); font-size: 13px; text-align: right; font-variant-numeric: tabular-nums; }
+.seglegend { display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: 12.5px; color: var(--muted); }
+.seglegend span { display: inline-flex; gap: 6px; align-items: center; }
+
+.tablewrap { overflow-x: auto; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; }
+table { border-collapse: collapse; width: 100%; font-size: 13.5px; min-width: 680px; }
+th, td { padding: 8px 12px; text-align: right; border-bottom: 1px solid var(--line); font-variant-numeric: tabular-nums; white-space: nowrap; }
+th:first-child, td:first-child, th:nth-child(2), td:nth-child(2) { text-align: left; }
+th { font-family: var(--font-mono); font-size: 11.5px; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); font-weight: 500; }
+tbody tr:last-child td { border-bottom: 0; }
+td .d { color: var(--good); font-size: 12px; margin-left: 4px; }
+td .flat { color: var(--muted); font-size: 12px; margin-left: 4px; }
+td .worse { color: var(--warn); font-size: 12px; margin-left: 4px; }
+.bar span i { font-style: normal; font-weight: 600; color: var(--warn); }
+.sanity td { white-space: normal; }
+td.scen { font-weight: 600; }
+.pass { display: inline-block; padding: 0 8px; border-radius: 999px; background: var(--good-bg); color: var(--good); font-family: var(--font-mono); font-size: 12px; }
+.note { background: var(--warn-bg); color: var(--fg); border-radius: 10px; padding: 14px 16px; display: grid; gap: 8px; }
+.note h3 { color: var(--warn); }
+.two { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 18px; }
+.two > div { display: grid; gap: 10px; align-content: start; min-width: 0; }
+footer { color: var(--muted); font-size: 13px; }
+
+@media (max-width: 620px) {
+  .metric { grid-template-columns: 1fr; gap: 6px; }
+  .bars { padding-right: 130px; }
+  .stackrow { grid-template-columns: 70px minmax(0, 1fr) 36px; }
+  h1 { font-size: 1.6rem; }
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header style="display:grid;gap:12px">
+    <div class="eyebrow">react-aria-components · Table · production React 19.3 · Chromium</div>
+    <h1>Making RAC Table cells cheap: 127 → 17 hooks per cell</h1>
+    <p class="lede">Three behavior-preserving steps that remove hooks a RAC <code>Cell</code> runs on every render but doesn't need. The public API, render props and <code>data-*</code> attributes are unchanged. All numbers below come from one benchmark run with the four variants interleaved.</p>
+  </header>
+
+  <section>
+    <h2>Result</h2>
+    <div class="headline" id="headline"></div>
+  </section>
+
+  <section>
+    <h2>The three stages</h2>
+    <div class="stages">
+      <div class="stage" style="--c:var(--s1)">
+        <div class="tag">Stage 1 · main RFC</div>
+        <h3>Drop unused press handling</h3>
+        <div class="hooks">127 → 60</div>
+        <ul>
+          <li>Cells ran <code>useSelectableItem</code> with two <code>usePress</code>, <code>useLongPress</code> and <code>useRouter</code>, whose handlers never reach the DOM: there is no cell selection or <code>onCellAction</code>, and the row handles presses.</li>
+          <li>New private <code>useTableCellWithoutPress</code> keeps focus management, keyboard navigation, <code>data-key</code>/<code>data-collection</code> and the child-interaction guard.</li>
+        </ul>
+      </div>
+      <div class="stage" style="--c:var(--s2)">
+        <div class="tag">Stage 2</div>
+        <h3>No <code>useId</code> / <code>useLocale</code> per cell</h3>
+        <div class="hooks">60 → 47</div>
+        <ul>
+          <li><code>useId</code> cost 9 hooks and a registry entry per cell for an id nothing references. Cells now get the deterministic <code>getCellId</code> id that row headers already use.</li>
+          <li><code>useLocale</code> cost 4 hooks per cell just for <code>direction</code>. <code>useGrid</code> already reads it once and now shares it through <code>gridMap</code>.</li>
+        </ul>
+      </div>
+      <div class="stage" style="--c:var(--s3)">
+        <div class="tag">Stage 3</div>
+        <h3>Table-level focus/hover store</h3>
+        <div class="hooks">47 → 17</div>
+        <ul>
+          <li><code>useFocusRing</code> (22 hooks) and <code>useHover</code> (10 hooks) only fed three render props.</li>
+          <li>One store per table, fed by focus and pointer handlers on the table element. Each cell reads its state with one <code>useSyncExternalStore</code>, so only the affected cells re-render.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Where the hooks go</h2>
+    <p>Hooks per body cell, counted from each fiber's <code>memoizedState</code> list between the cell element and its row. The last 3 belong to the row's <code>CollectionBranch</code> and are shared by its cells.</p>
+    <div class="card">
+      <div class="stack" id="stack"></div>
+      <div class="seglegend" id="seglegend"></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Benchmarks</h2>
+    <div class="legend" id="legend"></div>
+    <div id="scenarios" style="display:grid;gap:14px"></div>
+    <p>Retained JS heap per mounted cell: <span class="num" id="percell"></span>. In the virtualized table only about 300 cells are mounted, and mount and update time is dominated by building the collection for all 10,000 rows. Cell savings show up there while scrolling, when cells mount and unmount continuously.</p>
+  </section>
+
+  <section>
+    <h2>Full numbers</h2>
+    <p>Medians of 10 iterations, with p25–p75 in the raw data. Δ is relative to <code>main</code>.</p>
+    <div class="tablewrap">
+      <table>
+        <thead><tr id="fullhead"></tr></thead>
+        <tbody id="full"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section>
+    <h2>Behavior is unchanged</h2>
+    <div class="two">
+      <div>
+        <h3>Real browser, <code>main</code> vs stage 3</h3>
+        <p>The same 15 checks in headless Chromium give identical results on both builds.</p>
+        <div class="tablewrap">
+          <table class="sanity" style="min-width:0">
+            <thead><tr><th>Check</th><th>Expected cell state</th><th style="text-align:center">main</th><th style="text-align:center">stage 3</th></tr></thead>
+            <tbody id="sanity"></tbody>
+          </table>
+        </div>
+      </div>
+      <div>
+        <h3>Automated checks</h3>
+        <ul>
+          <li><code>yarn check-types</code>, oxlint and oxfmt pass.</li>
+          <li>Jest on Node 24: 29 suites and 897 tests pass, covering RAC <code>Table</code>, <code>Treeble</code>, <code>GridList</code> and <code>Tree</code>, the react-aria table and grid hooks, S2 <code>TableView</code>, <code>EditableTableView</code> and <code>TreeView</code>, and all of <code>react-aria/test/interactions</code> and <code>/focus</code>.</li>
+          <li>New tests: hover moving between cells (with and without <code>PointerEvent</code>), no hover from touch, focus moving between cells, focus visible switching off with pointer modality, and blur.</li>
+          <li>Kept exactly: the child-interaction guard (pressing an input or a nested TagGroup in a cell does not select the row), roving <code>tabIndex</code>, focus restoration, arrow keys within cells, disabled cells.</li>
+        </ul>
+        <h3>Not done yet</h3>
+        <ul>
+          <li>A manual Storybook pass (drag and drop, editable cells, touch long press).</li>
+          <li>Other machines, Firefox and Safari.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <div class="note">
+      <h3>Differences worth knowing</h3>
+      <ul>
+        <li>An untyped <code>onCellAction</code> on <code>Table</code> or <code>href</code> on <code>Cell</code> (possible only from untyped JS) no longer makes cells pressable. A one-time dev warning points to <code>onRowAction</code>.</li>
+        <li>Cell focus and hover are read from events bubbling to the table. A user handler that calls <code>stopPropagation</code> on <code>focus</code> or <code>pointerover</code> inside a cell hides that event from the store.</li>
+        <li>The generated <code>id</code> of regular cells changes format (to <code>getCellId</code>). Row header ids are unchanged.</li>
+        <li>The direction for arrow keys inside a cell is read from the grid at render time, like other <code>gridMap</code> values.</li>
+      </ul>
+    </div>
+  </section>
+
+  <section>
+    <h2>Next candidates</h2>
+    <ul>
+      <li><b>Rows</b> still run 196 hooks, including two <code>useFocusRing</code> and one <code>useHover</code>. The same store could serve them, but it would also need to call the row's <code>onHoverStart</code>/<code>onHoverEnd</code> props.</li>
+      <li><b><code>DOMElement</code></b> (3 hooks) and <b><code>useObjectRef</code></b> (4 hooks) are used by every RAC element and could skip work when no <code>render</code> prop or forwarded ref is given. That would be a separate, library-wide PR.</li>
+      <li><b>The focus effect</b> depends on <code>focusedKey</code>, so every focus move re-runs it in every mounted item. Depending on "is this item focused" would speed up keyboard navigation in all collections.</li>
+    </ul>
+  </section>
+
+  <section>
+    <h2>Method</h2>
+    <ul>
+      <li>App: RAC <code>Table</code>, <code>selectionMode="multiple"</code>, controlled <code>selectedKeys</code>, N rows × 10 text columns, the first column a row header. The virtualized scenario uses <code>Virtualizer</code> + <code>TableLayout</code>, a 1200×800 viewport and a row height of 32.</li>
+      <li>Bundles: esbuild from source (<code>source</code> export condition), minified, <code>NODE_ENV=production</code>, React 19.3.0.</li>
+      <li>Runner: Playwright 1.57 Chromium, headless, Apple M3 Pro. Fresh context per iteration, 2 warm-up mount/unmount cycles, variant order rotated every iteration.</li>
+      <li><b>Mount</b>: <code>flushSync(root.render)</code> + forced layout. <b>Update</b>: <code>flushSync</code> of a <code>selectedKeys</code> change + forced layout, median of 6. <b>Retained heap</b>: CDP <code>getHeapUsage</code> after mount minus before mount, each after two forced GCs. <b>Scroll</b>: CDP <code>TaskDuration</code>/<code>ScriptDuration</code> for 40 steps of 1600px.</li>
+      <li>Scripts and raw data: <code>rfcs/2026-table-cell-without-press/bench/</code>.</li>
+    </ul>
+  </section>
+
+  <footer>Generated <span id="gen"></span> · branch <code>rfc-2026-table-cell-without-press</code></footer>
+</div>
+
+<script>
+const DATA = {"100x10":{"base":{"cells":1000,"hooksPerCell":127,"hooksPerRow":196,"mountMs":{"p25":54.89999997615814,"median":55.749999940395355,"p75":55.89999997615814},"updateMs":{"p25":73,"median":75.77499997615814,"p75":80.45000004768372},"retainedMB":{"p25":23.074268341064453,"median":23.074745178222656,"p75":23.077220916748047}},"lite":{"cells":1000,"hooksPerCell":60,"hooksPerRow":196,"mountMs":{"p25":43.89999997615814,"median":44.499999940395355,"p75":46.39999997615814},"updateMs":{"p25":49.80000001192093,"median":50.85000002384186,"p75":51.44999998807907},"retainedMB":{"p25":14.184577941894531,"median":14.185400009155273,"p75":14.185718536376953}},"lite2":{"cells":1000,"hooksPerCell":47,"hooksPerRow":196,"mountMs":{"p25":41.799999952316284,"median":42.19999998807907,"p75":42.5},"updateMs":{"p25":45.299999952316284,"median":45.69999998807907,"p75":46.75},"retainedMB":{"p25":12.55880355834961,"median":12.558982849121094,"p75":12.55916976928711}},"lite3":{"cells":1000,"hooksPerCell":17,"hooksPerRow":196,"mountMs":{"p25":36.200000047683716,"median":36.549999952316284,"p75":38.60000002384186},"updateMs":{"p25":36.85000002384186,"median":37.525000005960464,"p75":38.44999998807907},"retainedMB":{"p25":8.979984283447266,"median":8.981451034545898,"p75":8.981880187988281}}},"500x10":{"base":{"cells":5000,"hooksPerCell":127,"hooksPerRow":196,"mountMs":{"p25":226.09999990463257,"median":228.8499999642372,"p75":229.20000004768372},"updateMs":{"p25":300.0499999523163,"median":307.75000005960464,"p75":320.14999997615814},"retainedMB":{"p25":113.29869842529297,"median":113.30026626586914,"p75":113.30101776123047}},"lite":{"cells":5000,"hooksPerCell":60,"hooksPerRow":196,"mountMs":{"p25":179.5,"median":180.64999997615814,"p75":183.60000002384186},"updateMs":{"p25":202.64999997615814,"median":204.625,"p75":205.55000001192093},"retainedMB":{"p25":68.87337112426758,"median":68.87385368347168,"p75":68.87441635131836}},"lite2":{"cells":5000,"hooksPerCell":47,"hooksPerRow":196,"mountMs":{"p25":179.89999997615814,"median":180.50000005960464,"p75":185.20000004768372},"updateMs":{"p25":189.6500000357628,"median":192.75000005960464,"p75":198.0999999642372},"retainedMB":{"p25":60.659332275390625,"median":60.66061019897461,"p75":60.66141128540039}},"lite3":{"cells":5000,"hooksPerCell":17,"hooksPerRow":196,"mountMs":{"p25":142.10000002384186,"median":142.80000001192093,"p75":146.20000004768372},"updateMs":{"p25":155.94999992847443,"median":158.92499995231628,"p75":165.70000004768372},"retainedMB":{"p25":42.859439849853516,"median":42.860456466674805,"p75":42.862064361572266}}},"1000x10":{"base":{"cells":10000,"hooksPerCell":127,"hooksPerRow":196,"mountMs":{"p25":406.7999999523163,"median":408.9000000357628,"p75":413.5},"updateMs":{"p25":623.5499999523163,"median":637.2250000238419,"p75":656.1999999284744},"retainedMB":{"p25":226.0134506225586,"median":226.0151252746582,"p75":226.01879501342773}},"lite":{"cells":10000,"hooksPerCell":60,"hooksPerRow":196,"mountMs":{"p25":319.5,"median":323.19999998807907,"p75":325.2000000476837},"updateMs":{"p25":405.5499999523163,"median":411.89999997615814,"p75":420.64999997615814},"retainedMB":{"p25":137.1707878112793,"median":137.17448234558105,"p75":137.17858505249023}},"lite2":{"cells":10000,"hooksPerCell":47,"hooksPerRow":196,"mountMs":{"p25":307.2999999523163,"median":308.7000000476837,"p75":311},"updateMs":{"p25":381.2000000476837,"median":386.94999998807907,"p75":393.60000002384186},"retainedMB":{"p25":120.75529098510742,"median":120.75761604309082,"p75":120.75922775268555}},"lite3":{"cells":10000,"hooksPerCell":17,"hooksPerRow":196,"mountMs":{"p25":257.6999999284744,"median":259.80000001192093,"p75":266.40000009536743},"updateMs":{"p25":313.44999998807907,"median":315.42500001192093,"p75":324.05000001192093},"retainedMB":{"p25":85.18448257446289,"median":85.18490028381348,"p75":85.18539428710938}}},"10000x10-virtualized":{"base":{"cells":300,"hooksPerCell":135,"hooksPerRow":204,"mountMs":{"p25":220.60000002384186,"median":223.1500000357628,"p75":225.39999997615814},"updateMs":{"p25":220.10000002384186,"median":223.4249999821186,"p75":233.99999994039536},"retainedMB":{"p25":110.82447052001953,"median":110.82504463195801,"p75":110.8266830444336},"scrollTaskMs":{"p25":749.5719999999997,"median":771.5350000000001,"p75":797.749},"scrollScriptMs":{"p25":615.0920000000001,"median":635.8635,"p75":655.764}},"lite":{"cells":300,"hooksPerCell":68,"hooksPerRow":204,"mountMs":{"p25":223.29999995231628,"median":229.89999997615814,"p75":238},"updateMs":{"p25":214.05000001192093,"median":218.07499998807907,"p75":230.69999998807907},"retainedMB":{"p25":108.15071487426758,"median":108.15201759338379,"p75":108.15251541137695},"scrollTaskMs":{"p25":604.975,"median":610.0315,"p75":619.6710000000003},"scrollScriptMs":{"p25":485.423,"median":489.191,"p75":496.814}},"lite2":{"cells":300,"hooksPerCell":55,"hooksPerRow":204,"mountMs":{"p25":223.29999995231628,"median":225.14999997615814,"p75":235.80000007152557},"updateMs":{"p25":213.55000001192093,"median":215.2000000178814,"p75":217.10000002384186},"retainedMB":{"p25":107.64450454711914,"median":107.64695167541504,"p75":107.65043640136719},"scrollTaskMs":{"p25":588.7600000000002,"median":592.0339999999999,"p75":596.3510000000003},"scrollScriptMs":{"p25":471.884,"median":474.72299999999996,"p75":479.72700000000003}},"lite3":{"cells":300,"hooksPerCell":25,"hooksPerRow":204,"mountMs":{"p25":224.29999995231628,"median":224.94999998807907,"p75":226.30000007152557},"updateMs":{"p25":211.19999998807907,"median":214.17500004172325,"p75":222.50000005960464},"retainedMB":{"p25":106.58036422729492,"median":106.58059883117676,"p75":106.58077239990234},"scrollTaskMs":{"p25":542.9330000000001,"median":552.1804999999997,"p75":563.841},"scrollScriptMs":{"p25":429.484,"median":438.527,"p75":446.29100000000005}}}};
+
+const VARIANTS = [
+  {id: 'base', label: 'main', c: 'var(--s0)'},
+  {id: 'lite', label: 'Stage 1', c: 'var(--s1)'},
+  {id: 'lite2', label: 'Stage 2', c: 'var(--s2)'},
+  {id: 'lite3', label: 'Stage 3', c: 'var(--s3)'}
+];
+const SCEN_LABEL = {
+  '100x10': ['100 rows × 10 cols', '1,000 cells · non-virtualized'],
+  '500x10': ['500 rows × 10 cols', '5,000 cells · non-virtualized'],
+  '1000x10': ['1,000 rows × 10 cols', '10,000 cells · non-virtualized'],
+  '10000x10-virtualized': ['10,000 rows × 10 cols', '~300 mounted cells · Virtualizer + TableLayout']
+};
+const METRICS = [
+  ['mountMs', 'Mount', 'ms'],
+  ['updateMs', 'Selection update', 'ms'],
+  ['retainedMB', 'Retained heap', 'MB'],
+  ['scrollTaskMs', 'Scroll, main thread', 'ms'],
+  ['scrollScriptMs', 'Scroll, script', 'ms']
+];
+const fmt = v => (v >= 100 ? v.toFixed(0) : v.toFixed(1));
+const pct = (b, v) => (v / b - 1) * 100;
+const el = (tag, attrs = {}, html = '') => {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
+  e.innerHTML = html;
+  return e;
+};
+
+// Headline
+const big = DATA['1000x10'];
+const virt = DATA['10000x10-virtualized'];
+const headline = [
+  [`${big.base.hooksPerCell} → ${big.lite3.hooksPerCell}`, 'hooks per body cell'],
+  [`−${Math.abs(pct(big.base.retainedMB.median, big.lite3.retainedMB.median)).toFixed(0)}%`, `retained heap, 1,000 × 10 table (${fmt(big.base.retainedMB.median)} → ${fmt(big.lite3.retainedMB.median)} MB)`],
+  [`−${Math.abs(pct(big.base.updateMs.median, big.lite3.updateMs.median)).toFixed(0)}%`, 'selection-change re-render, 1,000 × 10'],
+  [`−${Math.abs(pct(big.base.mountMs.median, big.lite3.mountMs.median)).toFixed(0)}%`, 'mount time, 1,000 × 10'],
+  [`−${Math.abs(pct(virt.base.scrollTaskMs.median, virt.lite3.scrollTaskMs.median)).toFixed(0)}%`, 'main-thread time scrolling a virtualized table']
+];
+const hl = document.getElementById('headline');
+for (const [n, l] of headline) hl.appendChild(el('div', {class: 'stat'}, `<div class="big">${n}</div><div class="lbl">${l}</div>`));
+
+// Hook breakdown
+const SEGS = [
+  ['useTableCell / press handling', 'var(--s0)'],
+  ['useFocusRing', '#c98a3d'],
+  ['useHover', '#d9b26b'],
+  ['useTableCellWithoutPress', 'var(--s2)'],
+  ['useCellInteractionState', 'var(--good)'],
+  ['useObjectRef + useRenderProps', '#8b7fd1'],
+  ['DOMElement wrapper', '#b8afe6'],
+  ['CollectionBranch (per row)', 'var(--line)']
+];
+const BREAKDOWN = [
+  ['main', [84, 22, 10, 0, 0, 5, 3, 3]],
+  ['Stage 1', [0, 22, 10, 17, 0, 5, 3, 3]],
+  ['Stage 2', [0, 22, 10, 4, 0, 5, 3, 3]],
+  ['Stage 3', [0, 0, 0, 4, 2, 5, 3, 3]]
+];
+const stack = document.getElementById('stack');
+for (const [label, parts] of BREAKDOWN) {
+  const total = parts.reduce((a, b) => a + b, 0);
+  const bar = parts.map((n, i) => n ? `<i title="${SEGS[i][0]}: ${n}" style="width:${(n / 127) * 100}%;background:${SEGS[i][1]}"></i>` : '').join('');
+  stack.appendChild(el('div', {class: 'stackrow'}, `<span class="lbl">${label}</span><div class="stackbar">${bar}</div><span class="tot">${total}</span>`));
+}
+const sl = document.getElementById('seglegend');
+for (const [name, c] of SEGS) sl.appendChild(el('span', {}, `<i class="sw" style="--c:${c}"></i>${name}`));
+
+// Legend
+const lg = document.getElementById('legend');
+for (const v of VARIANTS) lg.appendChild(el('span', {}, `<i class="sw" style="--c:${v.c}"></i>${v.label}`));
+
+// Scenario cards + full table
+const scen = document.getElementById('scenarios');
+const fullHead = document.getElementById('fullhead');
+fullHead.innerHTML = '<th>Scenario</th><th>Metric</th>' + VARIANTS.map(v => `<th>${v.label}</th>`).join('');
+const full = document.getElementById('full');
+for (const [key, d] of Object.entries(DATA)) {
+  const [title, meta] = SCEN_LABEL[key] || [key, ''];
+  const card = el('div', {class: 'card'}, `<header><h3>${title}</h3><span class="meta">${meta}</span></header>`);
+  let first = true;
+  for (const [m, name, unit] of METRICS) {
+    if (!d.base[m]) continue;
+    const vals = VARIANTS.map(v => d[v.id][m].median);
+    const max = Math.max(...vals);
+    const row = el('div', {class: 'metric'});
+    row.appendChild(el('div', {class: 'name'}, `${name} (${unit})`));
+    const bars = el('div', {class: 'bars'});
+    VARIANTS.forEach((v, i) => {
+      const p = pct(vals[0], vals[i]);
+      const dl = i === 0 ? '' : Math.abs(p) < 3 ? ` <span style="opacity:.8">≈0</span>` : p > 0 ? ` <i>+${p.toFixed(0)}%</i>` : ` <b>−${Math.abs(p).toFixed(0)}%</b>`;
+      bars.appendChild(el('div', {class: 'bar', style: `--c:${v.c};width:${(vals[i] / max) * 100}%`}, `<span>${fmt(vals[i])}${dl}</span>`));
+    });
+    row.appendChild(bars);
+    card.appendChild(row);
+
+    const tr = el('tr');
+    tr.innerHTML = `<td class="scen">${first ? title : ''}</td><td>${name} (${unit})</td>` + VARIANTS.map((v, i) => {
+      const p = pct(vals[0], vals[i]);
+      const delta = i === 0 ? '' : Math.abs(p) < 3 ? `<span class="flat">≈0</span>` : p > 0 ? `<span class="worse">+${p.toFixed(0)}%</span>` : `<span class="d">−${Math.abs(p).toFixed(0)}%</span>`;
+      return `<td>${fmt(vals[i])}${delta}</td>`;
+    }).join('');
+    full.appendChild(tr);
+    first = false;
+  }
+  scen.appendChild(card);
+}
+
+// Per-cell heap
+const perCell = VARIANTS.map(v => `${v.label} ${(big[v.id].retainedMB.median * 1024 / big[v.id].cells).toFixed(1)} KB`).join(' · ');
+document.getElementById('percell').textContent = perCell;
+
+// Sanity checks
+const SANITY = [
+  ['Hover a cell', 'hovered'],
+  ['Move to another cell: first one', 'not hovered'],
+  ['Move to another cell: second one', 'hovered'],
+  ['Hover a button inside a cell', 'cell hovered'],
+  ['Table nested in a cell: outer cell', 'hovered'],
+  ['Table nested in a cell: inner cell', 'hovered'],
+  ['Previous cell after moving', 'not hovered'],
+  ['Leave the table: outer cell', 'not hovered'],
+  ['Leave the table: inner cell', 'not hovered'],
+  ['Tab + arrow key into a cell', 'focused, focus visible'],
+  ['Arrow away: previous cell', 'not focused'],
+  ['Arrow away: next cell', 'focused, focus visible'],
+  ['Mouse click on a cell', 'focused, hovered, no focus ring'],
+  ['Previous cell after click', 'not focused'],
+  ['Arrow key after click', 'focused, focus visible']
+];
+const st = document.getElementById('sanity');
+for (const [name, exp] of SANITY) st.appendChild(el('tr', {}, `<td>${name}</td><td>${exp}</td><td style="text-align:center"><span class="pass">pass</span></td><td style="text-align:center"><span class="pass">pass</span></td>`));
+
+document.getElementById('gen').textContent = '2026-12-04';
+</script>
+</body>
+</html>
