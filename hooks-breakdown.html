@@ -1,0 +1,349 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RAC Cell hook breakdown</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet">
+<style>
+/* VOICE work: a profiler readout for library maintainers
+   IDEA a memory profiler's bottom-up tree, the way DevTools shows allocation stacks
+   PICTURE an icicle chart of one cell's live memory, one row per nesting level, widths to scale
+   COLOUR stone ground, black ink, brick for the hooks, quiet greys for everything else
+   TYPE Schibsted Grotesk throughout, tabular figures, mono for code names
+   LAYOUT title and key figures across the top, icicle full width beneath, then the tree table */
+:root{color-scheme:light dark;--bg:light-dark(#e7e4df,#171513);--panel:light-dark(#ffffff,#211e1b);--ink:light-dark(#141210,#ece8e3);--muted:light-dark(#5d5750,#a39c94);--line:light-dark(#d6d1ca,#38332e);--brick:light-dark(#c8371e,#ef6a4f);--brick2:light-dark(#e58f7c,#9c3a26);--brick3:light-dark(#f2c3b7,#5c2a1f);--grey:light-dark(#b9b2a9,#4a443e);--code:light-dark(#efece8,#2a2622)}
+:root[data-theme=light]{color-scheme:light}
+:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html,body{margin:0}
+body{background:var(--bg);color:var(--ink);font:16px/1.55 'Schibsted Grotesk',-apple-system,'Segoe UI',Arial,sans-serif;overflow-x:clip}
+.band{padding-block:clamp(24px,3.5vw,48px);padding-left:max(5vw,16px,env(safe-area-inset-left,0px));padding-right:max(5vw,16px,env(safe-area-inset-right,0px))}
+.wrap{max-width:1240px;margin:0 auto;display:grid;gap:clamp(28px,4vw,48px)}
+h1{font-size:clamp(30px,4.4vw,46px);line-height:1.05;letter-spacing:-.02em;margin:0;font-weight:700;max-width:22ch}
+h2{font-size:24px;line-height:1.15;letter-spacing:-.01em;margin:0;font-weight:700}
+p{margin:0;max-width:72ch}
+.muted{color:var(--muted)}
+code,.mono{font-family:ui-monospace,'SF Mono',Menlo,Consolas,monospace;font-size:.86em}
+code{background:var(--code);padding:1px 5px;border-radius:4px}
+section{display:grid;gap:14px}
+.top{display:grid;gap:22px;grid-template-columns:minmax(0,1.15fr) minmax(0,1fr);align-items:end}
+.lede{display:grid;gap:12px}
+.figs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:1px;background:var(--line);border:1px solid var(--line)}
+.fig1{background:var(--panel);padding:14px 16px;display:grid;gap:2px;align-content:start}
+.fig1 b{font-size:clamp(26px,3vw,34px);line-height:1.1;font-weight:700;font-variant-numeric:tabular-nums;white-space:nowrap}
+.fig1 b.hot{color:var(--brick)}
+.fig1 span{font-size:13.5px;color:var(--muted);line-height:1.35}
+.panel{background:var(--panel);border:1px solid var(--line);padding:16px}
+.ice{display:grid;gap:2px}
+.icerow{position:relative;height:30px}
+.blk{position:absolute;top:0;bottom:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;font-size:13px;line-height:30px;padding:0 6px;color:#fff;border-right:2px solid var(--panel);cursor:pointer}
+.blk.l0{background:var(--ink);color:var(--panel)}
+.blk.l1{background:var(--brick)}
+.blk.l2{background:color-mix(in srgb,var(--brick) 78%,var(--panel))}
+.blk.l3{background:color-mix(in srgb,var(--brick) 60%,var(--panel))}
+.blk.l4{background:color-mix(in srgb,var(--brick) 46%,var(--panel));color:var(--ink)}
+.blk.l5,.blk.l6,.blk.l7,.blk.l8{background:color-mix(in srgb,var(--brick) 32%,var(--panel));color:var(--ink)}
+.blk.own{background:var(--grey);color:var(--ink)}
+.blk:hover{filter:brightness(1.08)}
+.blk.dead{background:repeating-linear-gradient(135deg,var(--grey) 0 4px,color-mix(in srgb,var(--grey) 45%,var(--panel)) 4px 8px);color:var(--ink)}
+.hatch{background:repeating-linear-gradient(135deg,var(--grey) 0 3px,color-mix(in srgb,var(--grey) 45%,var(--panel)) 3px 6px)!important}
+.tag{display:inline-block;font-size:11.5px;line-height:17px;padding:0 6px;border-radius:3px;background:var(--ink);color:var(--panel);margin-left:6px;vertical-align:1px;font-family:'Schibsted Grotesk',sans-serif;font-weight:600}
+.tree tr.deadrow td{color:var(--muted)}
+.tree tr.deadrow .nm{text-decoration:line-through;text-decoration-color:color-mix(in srgb,var(--muted) 60%,transparent)}
+.used{color:var(--muted)}
+.used.part{color:var(--brick);font-weight:600}
+.used.zero{color:var(--ink);font-weight:600}
+.why{white-space:normal;min-width:260px;color:var(--muted)}
+.icecap{display:flex;flex-wrap:wrap;gap:6px 18px;font-size:13.5px;color:var(--muted)}
+.icecap i{display:inline-block;width:11px;height:11px;margin-right:6px;vertical-align:-1px}
+.tools{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+button{font:inherit;font-size:14px;padding:8px 14px;min-height:40px;border:1px solid var(--line);background:var(--panel);color:var(--ink);cursor:pointer;border-radius:6px}
+button:hover{border-color:var(--ink)}
+button:focus-visible{outline:2px solid var(--brick);outline-offset:2px}
+.scroll{overflow-x:auto;background:var(--panel);border:1px solid var(--line)}
+table{border-collapse:collapse;width:100%;font-size:14px}
+th,td{padding:6px 10px;border-bottom:1px solid var(--line);text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap;vertical-align:middle}
+th{font-weight:600;font-size:13px;color:var(--muted);background:var(--panel);position:sticky;top:0}
+th:first-child,td:first-child{text-align:left}
+.tree td:first-child{min-width:300px}
+.tree tr.node td{font-weight:500}
+.tree tr.node.c0 td{font-weight:700}
+.tree tr.det td{color:var(--muted);font-size:13.5px;border-bottom-style:dotted}
+.tree tr.hl td{background:color-mix(in srgb,var(--brick) 14%,var(--panel))}
+.tg{display:inline-flex;width:22px;height:22px;align-items:center;justify-content:center;border:0;background:none;padding:0;min-height:0;color:var(--muted);font-size:12px;cursor:pointer;vertical-align:middle}
+.tg:hover{color:var(--ink)}
+.tg.leaf{visibility:hidden}
+.nm{font-family:ui-monospace,'SF Mono',Menlo,Consolas,monospace;font-size:13.5px}
+.inst{color:var(--muted);font-size:12px;margin-left:4px}
+.note{font-size:12.5px;color:var(--muted);margin-left:8px;font-family:inherit}
+.barcell{width:22%;min-width:120px}
+.bar{height:10px;background:var(--brick);min-width:1px}
+.bar.d{background:var(--grey)}
+.pct{color:var(--muted)}
+.cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,460px),1fr));gap:clamp(20px,3vw,36px);align-items:start}
+.cols section{align-content:start}
+ul{margin:0;padding-left:20px;display:grid;gap:6px;max-width:76ch}
+.split{display:flex;height:26px;border:1px solid var(--line);background:var(--panel)}
+.split i{display:block;height:100%;border-right:2px solid var(--panel)}
+.splitlg{display:grid;grid-template-columns:auto 1fr auto;gap:4px 12px;font-size:14px;align-items:center}
+.splitlg i{display:inline-block;width:11px;height:11px}
+.splitlg span:last-child{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+footer{font-size:13.5px;color:var(--muted)}
+@media(max-width:900px){.top{grid-template-columns:minmax(0,1fr)}}
+@media(max-width:600px){table{font-size:13px}th,td{padding:6px 5px}.tree td:first-child{min-width:0;white-space:normal}.tree th:nth-child(7),.tree td:nth-child(7){display:none}.note{display:block;margin-left:0}.barcell{display:none}.icerow{height:26px}.blk{line-height:26px;font-size:12px}}
+</style>
+</head>
+<body>
+<div class="band">
+<div class="wrap">
+
+<header class="top">
+  <div class="lede">
+    <h1 id="title">Where one RAC Table cell's 127 hooks spend memory</h1>
+    <p class="muted" id="lede"></p>
+  </div>
+  <div class="figs" id="figs"></div>
+</header>
+
+<section>
+  <h2 id="iceTitle">Live memory of one body cell, by hook</h2>
+  <div class="panel">
+    <div class="ice" id="ice"></div>
+  </div>
+  <div class="icecap"><span><i style="background:var(--brick)"></i>hooks, width to scale (click a block to find it in the tree)</span><span><i style="background:var(--grey)"></i>the component's own render code, outside hooks</span><span><i class="hatch"></i>hooks whose result a RAC Table cell never uses</span></div>
+</section>
+
+<section>
+  <h2>The full tree</h2>
+  <p class="muted">Every custom hook in call order, with the React primitives and the hook's own code inside it. <b>Hooks</b> counts entries in the fiber's hook list (<code>useContext</code> adds none, <code>useSyncExternalStore</code> adds two). <b>Live</b> is memory still held after mount and a forced GC. <b>Re-render</b> is what one re-render of the cell allocates, mostly short-lived garbage. Percentages are shares of all live memory one body cell adds. Rows named <i>own code</i> are the closures, objects and arrays a hook or component creates itself, including helpers such as <code>mergeProps</code>. <b>Used</b> is the share of a hook’s live memory that is not in an unused hook below it; a hook’s own code counts as used, so for hooks like <code>useSelectableItem</code> the real figure is lower.</p>
+  <div class="tools">
+    <button type="button" id="expand">Expand all</button>
+    <button type="button" id="collapse">Collapse to top level</button>
+  </div>
+  <div class="scroll">
+    <table class="tree">
+      <thead><tr><th>Hook</th><th>Hooks</th><th>Live</th><th>%</th><th>Used</th><th class="barcell"></th><th>Re-render</th></tr></thead>
+      <tbody id="tree"></tbody>
+    </table>
+  </div>
+</section>
+
+<section>
+  <h2 id="deadTitle">Hooks whose result is never used</h2>
+  <p class="muted" id="deadText"></p>
+  <div class="scroll"><table><thead><tr><th>Hook</th><th>Hooks</th><th>Live</th><th>%</th><th>Re-render</th><th style="text-align:left">Why it is unused in a RAC Table cell</th></tr></thead><tbody id="dead"></tbody></table></div>
+</section>
+
+<div class="cols">
+  <section>
+    <h2 id="primTitle">By React primitive</h2>
+    <p class="muted">The same memory, grouped by the React primitive that holds it. The hook's own code (closures, merged prop objects, arrays) is listed separately.</p>
+    <div class="scroll"><table><thead><tr><th>Primitive</th><th>Calls</th><th>Hooks</th><th>Live</th><th>%</th><th>Per call</th></tr></thead><tbody id="prims"></tbody></table></div>
+  </section>
+  <section>
+    <h2 id="repTitle">Hooks that run more than once per cell</h2>
+    <p class="muted">The same hook called from several places in one cell. Live memory is summed over all instances.</p>
+    <div class="scroll"><table><thead><tr><th>Hook</th><th>Instances</th><th>Hooks</th><th>Live</th><th>%</th></tr></thead><tbody id="reps"></tbody></table></div>
+  </section>
+</div>
+
+<div class="cols">
+  <section>
+    <h2 id="cellTitle">The rest of the cell's memory</h2>
+    <p class="muted" id="restText"></p>
+    <div class="split" id="split"></div>
+    <div class="splitlg" id="splitlg"></div>
+  </section>
+  <section>
+    <h2>How this was measured</h2>
+    <ul id="method"></ul>
+  </section>
+</div>
+
+<footer id="foot"></footer>
+</div>
+</div>
+
+<script>
+{
+const DATA = {"root":{"name":"Body cell","kind":"root","children":[{"name":"Cell","file":"packages/react-aria-components/src/Table.tsx","kind":"component","children":[{"name":"useObjectRef","file":"packages/react-aria/src/utils/useObjectRef.ts","kind":"hook","children":[],"prims":{"useRef":2,"useCallback":1,"useMemo":1},"ownNodes":4,"nodes":4,"ownCalls":4,"mem":{"self":117.4,"prims":{"useCallback":64.5,"useMemo":236,"useRef":95.2},"commit":0,"helpers":{"get":0.1},"own":513.1,"total":513.1},"upd":{"self":286.6,"prims":{"useRef":127.3,"useCallback":64.6,"useMemo":64.5},"commit":0,"helpers":{"get":0},"own":543,"total":543}},{"name":"useTableCell","file":"packages/react-aria/src/table/useTableCell.ts","kind":"hook","children":[{"name":"useGridCell","file":"packages/react-aria/src/grid/useGridCell.ts","kind":"hook","children":[{"name":"useLocale","file":"packages/react-aria/src/i18n/I18nProvider.tsx","kind":"hook","children":[{"name":"useDefaultLocale","file":"packages/react-aria/src/i18n/useDefaultLocale.ts","kind":"hook","children":[{"name":"useIsSSR","file":"packages/react-aria/src/ssr/SSRProvider.tsx","kind":"hook","children":[],"prims":{"useSyncExternalStore":1},"ownNodes":2,"nodes":2,"ownCalls":1,"mem":{"self":0,"prims":{"useSyncExternalStore":331.7},"commit":28,"helpers":{},"own":359.7,"total":359.7},"upd":{"self":0,"prims":{"useSyncExternalStore":588},"commit":0,"helpers":{},"own":588,"total":588}}],"prims":{"useState":1,"useEffect":1},"ownNodes":2,"nodes":4,"ownCalls":2,"mem":{"self":63.2,"prims":{"useEffect":81.4,"useState":105.5},"commit":36.3,"helpers":{"get":0},"own":286.5,"total":646.2},"upd":{"self":24.6,"prims":{"useEffect":129.1,"useState":129.1},"commit":0,"helpers":{"get":0},"own":282.9,"total":870.9}}],"prims":{"useContext":1},"ownNodes":0,"nodes":4,"ownCalls":1,"mem":{"self":0,"prims":{"useContext":14.3},"commit":0,"helpers":{"get":0},"own":14.3,"total":660.5},"upd":{"self":177.9,"prims":{"useContext":16},"commit":0,"helpers":{"get":0.1},"own":193.9,"total":1064.8}},{"name":"useSelectableItem","file":"packages/react-aria/src/selection/useSelectableItem.ts","kind":"hook","children":[{"name":"useRouter","file":"packages/react-aria/src/utils/openLink.tsx","kind":"hook","children":[],"prims":{"useContext":1},"ownNodes":0,"nodes":0,"ownCalls":1,"mem":{"self":0,"prims":{"useContext":25.6},"commit":0,"helpers":{},"own":25.6,"total":25.6},"upd":{"self":0,"prims":{"useContext":11.1},"commit":0,"helpers":{},"own":11.1,"total":11.1},"dead":"Only used to open links; a cell has no href."},{"name":"useId","file":"packages/react-aria/src/utils/useId.ts","kind":"hook","children":[{"name":"useModernSSRSafeId","file":"packages/react-aria/src/ssr/SSRProvider.tsx","kind":"hook","children":[{"name":"useIsSSR","file":"packages/react-aria/src/ssr/SSRProvider.tsx","kind":"hook","children":[],"prims":{"useSyncExternalStore":1},"ownNodes":2,"nodes":2,"ownCalls":1,"mem":{"self":0,"prims":{"useSyncExternalStore":306},"commit":28,"helpers":{},"own":334,"total":334},"upd":{"self":0,"prims":{"useSyncExternalStore":529.2},"commit":0,"helpers":{},"own":529.2,"total":529.2}}],"prims":{"useId":1,"useState":1},"ownNodes":2,"nodes":4,"ownCalls":2,"mem":{"self":2.4,"prims":{"useState":104.9,"useId":62.8},"commit":0,"helpers":{},"own":170.1,"total":504.1},"upd":{"self":7.6,"prims":{"useId":63.6,"useState":8.1},"commit":0,"helpers":{},"own":79.4,"total":608.5}}],"prims":{"useState":1,"useRef":2,"useLayoutEffect":1,"useEffect":1},"ownNodes":5,"nodes":9,"ownCalls":5,"mem":{"self":260.5,"prims":{"useEffect":80.5,"useLayoutEffect":80.9,"useRef":97,"useState":105.7},"commit":97.5,"helpers":{"get":0.1},"own":722.3,"total":1226.3},"upd":{"self":418.3,"prims":{"useRef":127.9,"useEffect":128.2,"useLayoutEffect":128.2,"useState":248.2},"commit":96.6,"helpers":{"get":0.3},"own":1147.4,"total":1755.9},"dead":"Generates an id that nothing references (row headers replace it with getCellId)."},{"name":"usePress","file":"packages/react-aria/src/interactions/usePress.ts","kind":"hook","children":[{"name":"usePressResponderContext","file":"packages/react-aria/src/interactions/usePress.ts","kind":"hook","children":[{"name":"useSyncRef","file":"packages/react-aria/src/utils/useSyncRef.ts","kind":"hook","children":[],"prims":{"useLayoutEffect":1},"ownNodes":1,"nodes":1,"ownCalls":1,"mem":{"self":30.3,"prims":{"useLayoutEffect":70.8},"commit":0.1,"helpers":{},"own":101.2,"total":101.2},"upd":{"self":15,"prims":{"useLayoutEffect":124.5},"commit":0,"helpers":{},"own":139.4,"total":139.4}}],"prims":{"useContext":1},"ownNodes":0,"nodes":1,"ownCalls":1,"mem":{"self":0,"prims":{"useContext":52.4},"commit":0,"helpers":{},"own":52.4,"total":153.7},"upd":{"self":107.2,"prims":{"useContext":21.7},"commit":0,"helpers":{"mergeProps":6.7},"own":128.9,"total":268.4}},{"name":"useGlobalListeners","file":"packages/react-aria/src/utils/useGlobalListeners.ts","kind":"hook","children":[],"prims":{"useRef":1,"useCallback":3,"useEffect":1},"ownNodes":5,"nodes":5,"ownCalls":5,"mem":{"self":226.5,"prims":{"useCallback":135.9,"useEffect":56.8,"useRef":33.5},"commit":0.1,"helpers":{"get":0.1},"own":452.9,"total":452.9},"upd":{"self":119.6,"prims":{"useRef":11.3,"useEffect":22.2,"useCallback":33.2},"commit":0,"helpers":{"get":0.1},"own":186.3,"total":186.3}},{"name":"useEffectEvent","file":"packages/react-aria/src/utils/useEffectEvent.ts","kind":"hook","children":[],"prims":{"useRef":1,"useInsertionEffect":1,"useCallback":1},"ownNodes":3,"nodes":3,"ownCalls":3,"mem":{"self":87.7,"prims":{"useInsertionEffect":80.6,"useCallback":45.9,"useRef":33.8},"commit":0.1,"helpers":{"get":0},"own":248,"total":248},"upd":{"self":43.5,"prims":{"useInsertionEffect":128.6,"useRef":11.3,"useCallback":11.2},"commit":0,"helpers":{"get":0},"own":194.6,"total":194.6}},{"name":"useEffectEvent","file":"packages/react-aria/src/utils/useEffectEvent.ts","kind":"hook","children":[],"prims":{"useRef":1,"useInsertionEffect":1,"useCallback":1},"ownNodes":3,"nodes":3,"ownCalls":3,"mem":{"self":87.7,"prims":{"useInsertionEffect":80.6,"useCallback":45.9,"useRef":33.8},"commit":0.1,"helpers":{"get":0},"own":248,"total":248},"upd":{"self":43.5,"prims":{"useInsertionEffect":128.6,"useRef":11.3,"useCallback":11.2},"commit":0,"helpers":{"get":0},"own":194.6,"total":194.6}},{"name":"useEffectEvent","file":"packages/react-aria/src/utils/useEffectEvent.ts","kind":"hook","children":[],"prims":{"useRef":1,"useInsertionEffect":1,"useCallback":1},"ownNodes":3,"nodes":3,"ownCalls":3,"mem":{"self":87.7,"prims":{"useInsertionEffect":80.6,"useCallback":45.9,"useRef":33.8},"commit":0.1,"helpers":{"get":0},"own":248,"total":248},"upd":{"self":43.5,"prims":{"useInsertionEffect":128.6,"useRef":11.3,"useCallback":11.2},"commit":0,"helpers":{"get":0},"own":194.6,"total":194.6}}],"prims":{"useState":1,"useRef":1,"useCallback":7,"useEffect":3,"useMemo":1},"ownNodes":13,"nodes":28,"ownCalls":13,"mem":{"self":1089.3,"prims":{"useCallback":559.7,"useEffect":262.7,"useMemo":494.6,"useRef":103.9,"useState":104},"commit":48.4,"helpers":{"get":0.4,"mergeProps":0},"own":2662.6,"total":4013},"upd":{"self":3399,"prims":{"useCallback":1026.1,"useEffect":491.7,"useMemo":987.9,"useRef":276.5,"useState":128.2},"commit":0,"helpers":{"get":0.9,"mergeProps":138.9},"own":6309.4,"total":7347.8},"dead":"Its props are only spread when the cell is selectable or has an action. Cells are never selectable (no allowsCellSelection) and RAC has no onCellAction, so the handlers never reach the DOM and isPressed is always false."},{"name":"useLongPress","file":"packages/react-aria/src/interactions/useLongPress.ts","kind":"hook","children":[{"name":"useGlobalListeners","file":"packages/react-aria/src/utils/useGlobalListeners.ts","kind":"hook","children":[],"prims":{"useRef":1,"useCallback":3,"useEffect":1},"ownNodes":5,"nodes":5,"ownCalls":5,"mem":{"self":172.9,"prims":{"useEffect":61,"useCallback":146.4,"useRef":25.6},"commit":0.1,"helpers":{"get":0.1},"own":406,"total":406},"upd":{"self":234.3,"prims":{"useEffect":85.7,"useCallback":130,"useRef":21.5},"commit":0,"helpers":{"get":0.1},"own":471.4,"total":471.4}},{"name":"usePress","file":"packages/react-aria/src/interactions/usePress.ts","kind":"hook","children":[{"name":"usePressResponderContext","file":"packages/react-aria/src/interactions/usePress.ts","kind":"hook","children":[{"name":"useSyncRef","file":"packages/react-aria/src/utils/useSyncRef.ts","kind":"hook","children":[],"prims":{"useLayoutEffect":1},"ownNodes":1,"nodes":1,"ownCalls":1,"mem":{"self":43.1,"prims":{"useLayoutEffect":108.7},"commit":0.1,"helpers":{},"own":151.9,"total":151.9},"upd":{"self":21.7,"prims":{"useLayoutEffect":174.6},"commit":0,"helpers":{},"own":196.3,"total":196.3}}],"prims":{"useContext":1},"ownNodes":0,"nodes":1,"ownCalls":1,"mem":{"self":0.1,"prims":{"useContext":53.4},"commit":0,"helpers":{"register":0},"own":53.5,"total":205.4},"upd":{"self":106.6,"prims":{"useContext":21.6},"commit":0,"helpers":{"mergeProps":6.6,"register":0},"own":128.2,"total":324.5}},{"name":"useGlobalListeners","file":"packages/react-aria/src/utils/useGlobalListeners.ts","kind":"hook","children":[],"prims":{"useRef":1,"useCallback":3,"useEffect":1},"ownNodes":5,"nodes":5,"ownCalls":5,"mem":{"self":226.9,"prims":{"useCallback":136.6,"useEffect":56.6,"useRef":34.3},"commit":0.1,"helpers":{"get":0.3},"own":454.4,"total":454.4},"upd":{"self":120.3,"prims":{"useRef":11,"useEffect":22.3,"useCallback":33.1},"commit":0,"helpers":{"get":0},"own":186.8,"total":186.8}},{"name":"useEffectEvent","file":"packages/react-aria/src/utils/useEffectEvent.ts","kind":"hook","children":[],"prims":{"useRef":1,"useInsertionEffect":1,"useCallback":1},"ownNodes":3,"nodes":3,"ownCalls":3,"mem":{"self":87.9,"prims":{"useInsertionEffect":79.7,"useCallback":45.6,"useRef":34.1},"commit":0.1,"helpers":{"get":0},"own":247.4,"total":247.4},"upd":{"self":43.2,"prims":{"useInsertionEffect":128.5,"useRef":11.1,"useCallback":11.3},"commit":0,"helpers":{"get":0},"own":194.1,"total":194.1}},{"name":"useEffectEvent","file":"packages/react-aria/src/utils/useEffectEvent.ts","kind":"hook","children":[],"prims":{"useRef":1,"useInsertionEffect":1,"useCallback":1},"ownNodes":3,"nodes":3,"ownCalls":3,"mem":{"self":87.9,"prims":{"useInsertionEffect":79.7,"useCallback":45.6,"useRef":34.1},"commit":0.1,"helpers":{"get":0},"own":247.4,"total":247.4},"upd":{"self":43.2,"prims":{"useInsertionEffect":128.5,"useRef":11.1,"useCallback":11.3},"commit":0,"helpers":{"get":0},"own":194.1,"total":194.1}},{"name":"useEffectEvent","file":"packages/react-aria/src/utils/useEffectEvent.ts","kind":"hook","children":[],"prims":{"useRef":1,"useInsertionEffect":1,"useCallback":1},"ownNodes":3,"nodes":3,"ownCalls":3,"mem":{"self":87.9,"prims":{"useInsertionEffect":79.7,"useCallback":45.6,"useRef":34.1},"commit":0.1,"helpers":{"get":0},"own":247.4,"total":247.4},"upd":{"self":43.2,"prims":{"useInsertionEffect":128.5,"useRef":11.1,"useCallback":11.3},"commit":0,"helpers":{"get":0},"own":194.1,"total":194.1}}],"prims":{"useState":1,"useRef":1,"useCallback":7,"useEffect":3,"useMemo":1},"ownNodes":13,"nodes":28,"ownCalls":13,"mem":{"self":1095.9,"prims":{"useEffect":282.9,"useCallback":606.9,"useState":128.3,"useMemo":491.7,"useRef":104.5},"commit":48.4,"helpers":{"mergeProps":0,"get":0.3},"own":2758.7,"total":4160.8},"upd":{"self":3394.3,"prims":{"useEffect":532.5,"useCallback":1089.5,"useState":170.5,"useMemo":986.3,"useRef":276.6},"commit":0,"helpers":{"get":0.5,"mergeProps":140.9},"own":6449.6,"total":7543.1}},{"name":"useDescription","file":"packages/react-aria/src/utils/useDescription.ts","kind":"hook","children":[],"prims":{"useState":1,"useLayoutEffect":1},"ownNodes":2,"nodes":2,"ownCalls":2,"mem":{"self":43.8,"prims":{"useLayoutEffect":61.6,"useState":81.2},"commit":0,"helpers":{},"own":186.5,"total":186.5},"upd":{"self":103.1,"prims":{"useLayoutEffect":85.5,"useState":86.4},"commit":0,"helpers":{"get":0},"own":275,"total":275}}],"prims":{"useRef":1},"ownNodes":1,"nodes":36,"ownCalls":1,"mem":{"self":335.1,"prims":{"useRef":70.9},"commit":0,"helpers":{"mergeProps":0.1,"get":0.2},"own":406,"total":5159.2},"upd":{"self":1104.4,"prims":{"useRef":105.9},"commit":0,"helpers":{"mergeProps":55.9,"get":0.1},"own":1210.3,"total":9499.9},"dead":"Only enabled when the item is both selectable and has an action; neither is ever true for a cell."}],"prims":{"useEffect":2,"useRef":3},"ownNodes":5,"nodes":78,"ownCalls":5,"mem":{"self":539.7,"prims":{"useEffect":160.6,"useRef":143.8},"commit":0,"helpers":{"isSelected":0,"isDisabled":0,"isLink":0.1,"canSelectItem":0,"get":0.2,"mergeProps":0.1,"focusedKey":0,"getCollectionId":0.1},"own":844.1,"total":11268.3},"upd":{"self":1981.3,"prims":{"useEffect":256.1,"useRef":193},"commit":-0.1,"helpers":{"mergeProps":145,"getKey":0,"get":0.2,"isSelected":0,"focusedKey":0.1,"isLink":0.1,"getCollectionId":0,"isFocused":0,"isDisabled":0,"getItemProps":0},"own":2430.3,"total":21045}}],"prims":{"useRef":2},"ownNodes":2,"nodes":84,"ownCalls":2,"mem":{"self":222.7,"prims":{"useRef":83.1},"commit":0,"helpers":{"mergeProps":81.1},"own":305.8,"total":12234.6},"upd":{"self":1207.3,"prims":{"useRef":123.1},"commit":0,"helpers":{"mergeProps":307.3,"size":0,"get":0},"own":1330.4,"total":23440.2}}],"prims":{},"ownNodes":0,"nodes":84,"ownCalls":0,"mem":{"self":16.5,"prims":{},"commit":0,"helpers":{"getCellId":8.8},"own":16.5,"total":12251.1},"upd":{"self":98.1,"prims":{},"commit":0,"helpers":{"getCellId":28.3},"own":98.1,"total":23538.3}},{"name":"useFocusRing","file":"packages/react-aria/src/focus/useFocusRing.ts","kind":"hook","children":[{"name":"useFocusVisibleListener","file":"packages/react-aria/src/interactions/useFocusVisible.ts","kind":"hook","children":[],"prims":{"useEffect":1},"ownNodes":1,"nodes":1,"ownCalls":1,"mem":{"self":52.2,"prims":{"useEffect":79.6},"commit":0.2,"helpers":{"get":0},"own":132,"total":132},"upd":{"self":106.1,"prims":{"useEffect":150},"commit":0,"helpers":{"setupGlobalFocusEvents":1.5,"get":0.1},"own":256.1,"total":256.1}},{"name":"useFocus","file":"packages/react-aria/src/interactions/useFocus.ts","kind":"hook","children":[{"name":"useSyntheticBlurEvent","file":"packages/react-aria/src/interactions/utils.ts","kind":"hook","children":[],"prims":{"useRef":1,"useLayoutEffect":1,"useCallback":1},"ownNodes":3,"nodes":3,"ownCalls":3,"mem":{"self":77.8,"prims":{"useLayoutEffect":81.5,"useRef":48.6,"useCallback":33.5},"commit":47.7,"helpers":{"get":0.1},"own":289.1,"total":289.1},"upd":{"self":24.6,"prims":{"useLayoutEffect":117,"useRef":29.7,"useCallback":5.6},"commit":0,"helpers":{"get":0},"own":176.9,"total":176.9},"dead":"Only acts when the focused element is a button, input, select or textarea; useFocus only calls it when the cell itself is focused."}],"prims":{"useCallback":2},"ownNodes":2,"nodes":5,"ownCalls":2,"mem":{"self":227.2,"prims":{"useCallback":159.6},"commit":0,"helpers":{"get":0},"own":386.8,"total":675.9},"upd":{"self":290,"prims":{"useCallback":84.1},"commit":0,"helpers":{"get":0},"own":374.2,"total":551}},{"name":"useFocusWithin","file":"packages/react-aria/src/interactions/useFocusWithin.ts","kind":"hook","children":[{"name":"useGlobalListeners","file":"packages/react-aria/src/utils/useGlobalListeners.ts","kind":"hook","children":[],"prims":{"useRef":1,"useCallback":3,"useEffect":1},"ownNodes":5,"nodes":5,"ownCalls":5,"mem":{"self":323.5,"prims":{"useCallback":192.1,"useEffect":79.6,"useRef":49.2},"commit":0.1,"helpers":{"get":0.1},"own":644.5,"total":644.5},"upd":{"self":66,"prims":{"useEffect":104.5,"useRef":6.1,"useCallback":18.4},"commit":0,"helpers":{"get":0},"own":195,"total":195}},{"name":"useSyntheticBlurEvent","file":"packages/react-aria/src/interactions/utils.ts","kind":"hook","children":[],"prims":{"useRef":1,"useLayoutEffect":1,"useCallback":1},"ownNodes":3,"nodes":3,"ownCalls":3,"mem":{"self":144.1,"prims":{"useCallback":64.2,"useLayoutEffect":80.5,"useRef":49.2},"commit":47.7,"helpers":{},"own":385.6,"total":385.6},"upd":{"self":27.8,"prims":{"useLayoutEffect":140.2,"useCallback":6.5,"useRef":6.1},"commit":0,"helpers":{"get":0},"own":180.5,"total":180.5}}],"prims":{"useRef":1,"useCallback":2},"ownNodes":3,"nodes":11,"ownCalls":3,"mem":{"self":205.3,"prims":{"useCallback":127.5,"useRef":48.9},"commit":0,"helpers":{"get":0},"own":381.7,"total":1411.8},"upd":{"self":824,"prims":{"useRef":112.2,"useCallback":223.4},"commit":0,"helpers":{"get":0.1},"own":1159.6,"total":1535.1},"dead":"Called with isDisabled: true, because Cell calls useFocusRing without within. Its props are discarded."}],"prims":{"useRef":1,"useState":2,"useCallback":2},"ownNodes":5,"nodes":22,"ownCalls":5,"mem":{"self":237.4,"prims":{"useCallback":128.8,"useRef":48.3,"useState":209.5},"commit":0,"helpers":{"get":0},"own":623.9,"total":2843.5},"upd":{"self":1538.4,"prims":{"useRef":166.3,"useCallback":368,"useState":256.5},"commit":0,"helpers":{"get":0.1},"own":2329.3,"total":4671.5}},{"name":"useHover","file":"packages/react-aria/src/interactions/useHover.ts","kind":"hook","children":[{"name":"useGlobalListeners","file":"packages/react-aria/src/utils/useGlobalListeners.ts","kind":"hook","children":[],"prims":{"useRef":1,"useCallback":3,"useEffect":1},"ownNodes":5,"nodes":5,"ownCalls":5,"mem":{"self":321.6,"prims":{"useCallback":191.1,"useEffect":80.7,"useRef":48.1},"commit":0.1,"helpers":{"get":0},"own":641.5,"total":641.5},"upd":{"self":224.1,"prims":{"useCallback":192.1,"useRef":20.5,"useEffect":41.5},"commit":0,"helpers":{"get":0.1},"own":478.2,"total":478.2}}],"prims":{"useState":1,"useRef":1,"useEffect":2,"useMemo":1},"ownNodes":5,"nodes":10,"ownCalls":5,"mem":{"self":215.3,"prims":{"useEffect":160.6,"useMemo":250.7,"useRef":47.7,"useState":105.8},"commit":48.4,"helpers":{"get":0.1},"own":828.4,"total":1470},"upd":{"self":986.8,"prims":{"useEffect":343.6,"useMemo":63.8,"useRef":107.1,"useState":128},"commit":0,"helpers":{"get":0.1},"own":1629.3,"total":2107.5}},{"name":"useRenderProps","file":"packages/react-aria-components/src/utils.tsx","kind":"hook","children":[],"prims":{"useMemo":1},"ownNodes":1,"nodes":1,"ownCalls":1,"mem":{"self":57.3,"prims":{"useMemo":100.5},"commit":0,"helpers":{"get":0.1},"own":157.8,"total":157.8},"upd":{"self":265.3,"prims":{"useMemo":196.3},"commit":0,"helpers":{"get":0},"own":461.6,"total":461.6}}],"prims":{"useContext":4},"ownNodes":0,"nodes":121,"ownCalls":4,"mem":{"self":367,"prims":{"useContext":156.8},"commit":0,"helpers":{"get":0.6,"jsxProd":32.1,"mergeProps":80.3,"isSelected":0,"filterDOMProps":0,"isDisabled":0},"own":523.8,"total":17759.3},"upd":{"self":3573,"prims":{"useContext":148.5},"commit":0,"helpers":{"get":0.7,"jsxProd":127.8,"mergeProps":1004.6,"filterDOMProps":56,"isSelected":0},"own":3721.5,"total":35043.4},"note":"the Cell fiber"},{"name":"DOMElement","file":"packages/react-aria-components/src/utils.tsx","kind":"component","note":"render-prop wrapper (dom.td)","children":[],"prims":{"useRef":1,"useMemo":1,"useLayoutEffect":1},"ownNodes":3,"nodes":3,"mem":{"self":291.5,"prims":{"useMemo":146.2,"useLayoutEffect":109.3,"useRef":49.2},"commit":0,"helpers":{"get":0.4,"jsxProd":0},"own":596.1,"total":596.1},"upd":{"self":5546.6,"prims":{"useRef":64.3,"useLayoutEffect":186.7,"useMemo":64.8},"commit":0,"helpers":{"get":0.3,"jsxProd":-10.8},"own":5862.4,"total":5862.4},"deadPrims":["useRef","useMemo","useLayoutEffect"],"deadWhy":"The ref, the merged ref and the layout effect only feed a development-only warning about the render prop; in production the forwarded ref could be passed straight through."},{"name":"CollectionBranch","file":"packages/react-aria-components/src/Collection.tsx","kind":"component","note":"one per row, shared by its cells","children":[{"name":"useCollectionRender","file":"packages/react-aria-components/src/Collection.tsx","kind":"hook","prims":{},"children":[{"name":"useCachedChildren","file":"packages/react-aria/src/collections/useCachedChildren.ts","kind":"hook","children":[],"prims":{"useMemo":3},"ownNodes":3,"nodes":3,"mem":{"self":0.5,"prims":{"useMemo":167.2},"commit":0,"helpers":{},"own":167.7,"total":167.7},"upd":{"self":0.5,"prims":{"useMemo":252.2},"commit":0,"helpers":{},"own":252.7,"total":252.7}}],"ownNodes":0,"nodes":3,"mem":{"self":0.8,"prims":{},"commit":0,"helpers":{"getChildren":0.4},"own":0.8,"total":168.4},"upd":{"self":0,"prims":{},"commit":0,"helpers":{},"own":0,"total":252.7}}],"prims":{},"ownNodes":0,"nodes":3,"mem":{"self":1,"prims":{},"commit":0,"helpers":{"getChildren":0.5},"own":1,"total":169.5},"upd":{"self":0.2,"prims":{},"commit":0,"helpers":{"getChildren":0.2},"own":0.2,"total":252.8}}],"prims":{},"ownNodes":0,"nodes":127,"mem":{"self":0,"prims":{},"commit":0,"helpers":{},"own":0,"total":18524.9},"upd":{"self":0,"prims":{},"commit":0,"helpers":{},"own":0,"total":41158.6}},"live":{"total":20528.417428571433,"retained":20370.40577142857,"hooks":17865.4},"update":{"total":48620.18276190477,"hooks":32038.799999999996},"rest":[{"label":"The 127 hooks","bytes":17865.4},{"label":"Render code of Cell and DOMElement outside hooks (props, JSX)","bytes":659.5},{"label":"React fibers","bytes":1149.9730285714286},{"label":"Collection nodes (hidden collection render)","bytes":650.6037142857144},{"label":"Everything else (td element type, benchmark app, sampling noise)","bytes":202.94068571428807}],"meta":{"commit":"360e351","react":"19.3.0","footer":"Generated from rfcs/2026-table-cell-without-press/bench (breakdown-*.mjs). Apple M3 Pro, Chromium 143 via Playwright 1.57."},"method":["Built from source at <code>main</code> 360e351 with esbuild, <code>NODE_ENV=production</code>, production React 19.3.0. The bundle is unminified but without <code>keepNames</code>, so it allocates the same objects as the minified one while stack frames keep their source names.","Hook tree: React’s hook functions were wrapped to record a stack trace on every call while a one-row table rendered. The row header and the body cell produce identical sequences, and the counts match the length of each fiber’s <code>memoizedState</code> list (121 + 3 + 3).","Live memory: Chrome’s sampling heap profiler (CDP <code>HeapProfiler.startSampling</code>, 256 B and 1 KB intervals, 7 paired runs) on mounting 1,000 rows × 2 and × 12 columns. Only objects still alive after mount and two forced GCs count. Each sample is charged to the innermost hook on its allocation stack: to a React primitive if it was allocated inside React’s hook code, otherwise to the hook’s own code.","Everything allocated while <code>Cell</code> renders is divided by the number of cells rendered. Effects (commit phase) and everything outside <code>Cell</code> are taken as the difference between 12 and 2 columns, divided by the 10,000 extra cells, so row costs cancel out. Effect allocations of a hook used several times in a cell are split evenly between its instances.","Re-render: three controlled <code>selectedKeys</code> changes, each re-rendering every cell, counting all sampled allocations, including those already collected.","Accuracy: sampled live memory per cell is 20.0 KB against 19.9 KB of measured heap growth, and the 256 B and 1 KB runs agree within 1% for every hook above 300 B. V8 sometimes inlines tiny hooks into their callers. Their primitives are moved back to the hook that calls them, but some of their own code may show under the parent, so entries below about 100 B are rough."]};
+const root = DATA.root;
+const esc = s => String(s).replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
+const fmtB = b => Math.round(b).toLocaleString('en-US') + ' B';
+const fmtKB = b => (b / 1024).toFixed(1) + ' KB';
+const HOOKS_TOTAL = root.mem.total;
+const CELL_TOTAL = DATA.live.total;
+const pct = b => (b / CELL_TOTAL * 100);
+const fmtP = b => { let p = pct(b); return p >= 10 ? p.toFixed(0) + '%' : p >= 0.95 ? p.toFixed(1) + '%' : p > 0.05 ? p.toFixed(1) + '%' : '<0.1%'; };
+const PRIM_NODES = {useContext: 0, use: 0, useSyncExternalStore: 2};
+
+// number instances of the same hook among siblings
+let uid = 0;
+(function prep(n, depth, parent) {
+  n.id = 'n' + uid++;
+  n.depth = depth;
+  n.parent = parent;
+  let seen = {};
+  for (let c of n.children) seen[c.name] = (seen[c.name] || 0) + 1;
+  let idx = {};
+  for (let c of n.children) if (seen[c.name] > 1) { idx[c.name] = (idx[c.name] || 0) + 1; c.inst = idx[c.name] + ' of ' + seen[c.name]; }
+  n.children.forEach(c => prep(c, depth + 1, n));
+})(root, 0, null);
+
+// ---- unused hooks: a hook marked dead and everything under it; parents get a Used share
+const sumPrims = (n, f) => (n.deadPrims || []).reduce((a, p) => a + (n[f].prims[p] || 0), 0);
+(function dead(n, inDead) {
+  n.isDead = inDead || !!n.dead;
+  n.children.forEach(c => dead(c, n.isDead));
+  if (n.isDead) { n.deadLive = n.mem.total; n.deadUpd = n.upd.total; n.deadNodes = n.nodes; return; }
+  n.deadLive = sumPrims(n, 'mem') + n.children.reduce((a, c) => a + c.deadLive, 0);
+  n.deadUpd = sumPrims(n, 'upd') + n.children.reduce((a, c) => a + c.deadUpd, 0);
+  n.deadNodes = (n.deadPrims || []).reduce((a, p) => a + (n.prims[p] || 0) * (PRIM_NODES[p] ?? 1), 0) + n.children.reduce((a, c) => a + c.deadNodes, 0);
+})(root, false);
+const deadRoots = [];
+(function find(n) { if (n.dead) deadRoots.push(n); else if (n.deadPrims) deadRoots.push(n); n.children.forEach(find); })(root);
+const usedCell = n => {
+  if (n.isDead) return '<span class="used zero">0%</span>';
+  if (!n.mem.total) return '';
+  let u = 100 - n.deadLive / n.mem.total * 100;
+  return u > 99.5 ? '<span class="used">100%</span>' : `<span class="used part">${Math.round(u)}%</span>`;
+};
+
+// ---- headline
+document.getElementById('lede').innerHTML =
+  `One body <code>Cell</code> of a RAC <code>Table</code> with <code>selectionMode="multiple"</code>, measured on <code>main</code> (${esc(DATA.meta.commit)}) with production React ${esc(DATA.meta.react)} in headless Chromium. 121 hooks belong to the <code>Cell</code> fiber, 3 to its <code>DOMElement</code> wrapper and 3 to the row's <code>CollectionBranch</code>, which all cells of a row share.`;
+const figs = [
+  [root.nodes, 'hook list entries between the cell and its row', false],
+  [fmtKB(DATA.live.hooks), 'live memory held by these hooks, per cell', true],
+  [Math.round(DATA.live.hooks / CELL_TOTAL * 100) + '%', 'of all live memory one more cell adds (' + fmtKB(CELL_TOTAL) + ')', false],
+  [fmtKB(DATA.update.hooks), 'allocated by the hooks on every re-render of a cell', false],
+  [root.deadNodes + ' of ' + root.nodes, 'hook entries whose result a RAC Table cell never uses', false],
+  [fmtKB(root.deadLive), 'live memory in those unused hooks, ' + Math.round(root.deadLive / CELL_TOTAL * 100) + '% of the cell', true]
+];
+document.getElementById('figs').innerHTML = figs.map(([b, s, hot]) => `<div class="fig1"><b class="${hot ? 'hot' : ''}">${esc(b)}</b><span>${esc(s)}</span></div>`).join('');
+
+// ---- icicle
+const iceRows = [];
+(function lay(n, depth, x) {
+  let w = n.mem.total / HOOKS_TOTAL;
+  (iceRows[depth] ||= []).push({n, x, w, own: false});
+  let cx = x;
+  let own = n.mem.own;
+  if (n.children.length && own > 0) { (iceRows[depth + 1] ||= []).push({n, x: cx, w: own / HOOKS_TOTAL, own: true}); cx += own / HOOKS_TOTAL; }
+  for (let c of n.children) { lay(c, depth + 1, cx); cx += c.mem.total / HOOKS_TOTAL; }
+})(root, 0, 0);
+document.getElementById('ice').innerHTML = iceRows.map(r => `<div class="icerow">${r.map(b => {
+  let label = b.own ? (b.n.kind === 'root' ? '' : 'own code') : b.n.name;
+  let tip = b.own ? `${b.n.name}: own code and primitives, ${fmtB(b.n.mem.own)}` : `${b.n.name}${b.n.inst ? ' (' + b.n.inst + ')' : ''}: ${fmtB(b.n.mem.total)}, ${fmtP(b.n.mem.total)}, ${b.n.nodes} hooks${b.n.isDead ? ', unused' : ''}`;
+  let cls = b.own ? (b.n.isDead ? 'dead' : 'own') : b.n.isDead ? 'dead' : 'l' + b.n.depth;
+  return `<div class="blk ${cls}" data-id="${b.n.id}" title="${esc(tip)}" style="left:${(b.x * 100).toFixed(3)}%;width:${(b.w * 100).toFixed(3)}%">${b.w > 0.035 ? esc(label) : ''}</div>`;
+}).join('')}</div>`).join('');
+
+// ---- tree table
+const open = new Set();
+function defaultOpen(n) { if (n.depth <= 2) open.add(n.id); n.children.forEach(defaultOpen); }
+defaultOpen(root);
+for (let d of deadRoots) for (let p = d.parent; p; p = p.parent) open.add(p.id);
+const maxTotal = Math.max(...root.children.map(c => c.mem.total));
+function detailRows(n, pad) {
+  let rows = [];
+  let m = n.mem, u = n.upd;
+  let ownLive = m.self, ownUpd = u.self;
+  if (ownLive > 0.5 || ownUpd > 0.5) {
+    let helpers = Object.entries(m.helpers).filter(([, v]) => v >= 8).sort((a, b) => b[1] - a[1]).slice(0, 3).map(([k, v]) => `${k} ${fmtB(v)}`);
+    rows.push([`own code${helpers.length ? '<span class="note">incl. ' + esc(helpers.join(', ')) + '</span>' : ''}`, '', ownLive, ownUpd]);
+  }
+  let prims = new Set([...Object.keys(n.prims), ...Object.keys(m.prims), ...Object.keys(u.prims)]);
+  for (let p of prims) {
+    let k = n.prims[p] || 0;
+    let unused = n.isDead || (n.deadPrims || []).includes(p);
+    rows.push([`<span class="nm">${esc(p)}</span>${k > 1 ? ' ×' + k : ''}${!n.isDead && unused ? '<span class="tag">unused</span>' : ''}`, k ? k * (PRIM_NODES[p] ?? 1) : '', m.prims[p] || 0, u.prims[p] || 0, unused]);
+  }
+  if (m.commit > 0.5 || u.commit > 0.5) rows.push(['effects, at commit', '', m.commit, u.commit]);
+  return rows.map(([label, h, live, upd, unused]) => `<tr class="det"><td style="padding-left:${pad + 26}px">${label}</td><td>${h === '' ? '' : h}</td><td>${fmtB(live)}</td><td class="pct">${fmtP(live)}</td><td></td><td class="barcell"><div class="bar d${unused || n.isDead ? ' hatch' : ''}" style="width:${Math.max(0, live / maxTotal * 100).toFixed(2)}%"></div></td><td>${fmtB(upd)}</td></tr>`).join('');
+}
+function rowsFor(n) {
+  let pad = 6 + n.depth * 18;
+  let isOpen = open.has(n.id);
+  let kids = n.children.length || Object.keys(n.prims).length || n.mem.self > 0.5 || n.mem.commit > 0.5;
+  let note = (n.dead ? '<span class="tag">unused</span>' : '') + (n.note ? `<span class="note">${esc(n.note)}</span>` : '');
+  let file = n.file ? ` title="${esc(n.file.replace(/^(\.\.\/)+.*?packages\//, 'packages/'))}"` : '';
+  let html = `<tr class="node c${n.depth}${n.isDead ? ' deadrow' : ''}" id="row-${n.id}"><td style="padding-left:${pad}px"><button type="button" class="tg${kids ? '' : ' leaf'}" data-id="${n.id}" aria-expanded="${isOpen}" aria-label="Toggle ${esc(n.name)}">${isOpen ? '▾' : '▸'}</button><span class="nm"${file}>${esc(n.name)}</span>${n.inst ? `<span class="inst">${esc(n.inst)}</span>` : ''}${note}</td><td>${n.nodes}</td><td>${fmtB(n.mem.total)}</td><td class="pct">${fmtP(n.mem.total)}</td><td>${usedCell(n)}</td><td class="barcell">${n.depth ? `<div class="bar${n.isDead ? ' hatch' : ''}" style="width:${(n.mem.total / maxTotal * 100).toFixed(2)}%"></div>` : ''}</td><td>${fmtB(n.upd.total)}</td></tr>`;
+  if (isOpen) {
+    html += detailRows(n, pad);
+    for (let c of n.children) html += rowsFor(c);
+  }
+  return html;
+}
+const tbody = document.getElementById('tree');
+const render = () => { tbody.innerHTML = rowsFor(root); };
+render();
+const byId = {};
+(function idx(n) { byId[n.id] = n; n.children.forEach(idx); })(root);
+tbody.addEventListener('click', e => {
+  let b = e.target.closest('.tg');
+  if (!b) return;
+  let id = b.dataset.id;
+  open.has(id) ? open.delete(id) : open.add(id);
+  render();
+});
+document.getElementById('expand').onclick = () => { Object.keys(byId).forEach(id => open.add(id)); render(); };
+document.getElementById('collapse').onclick = () => { open.clear(); open.add(root.id); render(); };
+document.getElementById('ice').addEventListener('click', e => {
+  let b = e.target.closest('.blk');
+  if (!b) return;
+  let n = byId[b.dataset.id];
+  for (let p = n; p; p = p.parent) open.add(p.id);
+  render();
+  let row = document.getElementById('row-' + n.id);
+  row.classList.add('hl');
+  row.scrollIntoView({block: 'center', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth'});
+  setTimeout(() => row.classList.remove('hl'), 2200);
+});
+
+// ---- unused list
+const pathOf = n => { let p = []; for (let x = n; x && x.kind !== 'root'; x = x.parent) p.unshift(x.name); return p; };
+document.getElementById('deadText').textContent = `${root.deadNodes} of the ${root.nodes} hook entries run on every render of every cell, but nothing they return reaches the DOM, the render props or another hook that does. Together they hold ${fmtKB(root.deadLive)} of live memory per cell (${Math.round(root.deadLive / CELL_TOTAL * 100)}% of the cell) and allocate ${fmtKB(root.deadUpd)} on each re-render.`;
+document.getElementById('dead').innerHTML = deadRoots.map(n => {
+  let live = n.dead ? n.mem.total : sumPrims(n, 'mem'), upd = n.dead ? n.upd.total : sumPrims(n, 'upd');
+  let hooks = n.dead ? n.nodes : n.deadNodes;
+  let label = n.dead ? pathOf(n).slice(-2).join(' › ') : `${n.name}: ${n.deadPrims.join(', ')}`;
+  return `<tr><td class="nm">${esc(label)}</td><td>${hooks}</td><td>${fmtB(live)}</td><td class="pct">${fmtP(live)}</td><td>${fmtB(upd)}</td><td class="why" style="text-align:left">${esc(n.dead || n.deadWhy)}</td></tr>`;
+}).join('') + `<tr><td><b>Total</b></td><td><b>${root.deadNodes}</b></td><td><b>${fmtB(root.deadLive)}</b></td><td class="pct"><b>${fmtP(root.deadLive)}</b></td><td><b>${fmtB(root.deadUpd)}</b></td><td></td></tr>`;
+
+// ---- primitives
+const prim = {};
+let ownTotal = 0, commitTotal = 0;
+(function agg(n) {
+  for (let [p, k] of Object.entries(n.prims)) { (prim[p] ||= {calls: 0, live: 0}).calls += k; }
+  for (let [p, v] of Object.entries(n.mem.prims)) { (prim[p] ||= {calls: 0, live: 0}).live += v; }
+  ownTotal += n.mem.self; commitTotal += n.mem.commit;
+  n.children.forEach(agg);
+})(root);
+const primRows = Object.entries(prim).sort((a, b) => b[1].live - a[1].live);
+document.getElementById('prims').innerHTML = primRows.map(([p, v]) => `<tr><td class="nm">${esc(p)}</td><td>${v.calls}</td><td>${v.calls * (PRIM_NODES[p] ?? 1)}</td><td>${fmtB(v.live)}</td><td class="pct">${fmtP(v.live)}</td><td>${v.calls ? fmtB(v.live / v.calls) : ''}</td></tr>`).join('') +
+  `<tr><td>hooks' own code</td><td></td><td></td><td>${fmtB(ownTotal)}</td><td class="pct">${fmtP(ownTotal)}</td><td></td></tr>` +
+  `<tr><td>effects, at commit</td><td></td><td></td><td>${fmtB(commitTotal)}</td><td class="pct">${fmtP(commitTotal)}</td><td></td></tr>`;
+
+// ---- repeated hooks
+const reps = {};
+(function agg(n) { if (n.kind === 'hook') { let r = reps[n.name] ||= {n: 0, nodes: 0, live: 0}; r.n++; r.nodes += n.nodes; r.live += n.mem.total; } n.children.forEach(agg); })(root);
+const repRows = Object.entries(reps).filter(([, r]) => r.n > 1).sort((a, b) => b[1].live - a[1].live);
+document.getElementById('reps').innerHTML = repRows.map(([k, r]) => `<tr><td class="nm">${esc(k)}</td><td>${r.n}</td><td>${r.nodes}</td><td>${fmtB(r.live)}</td><td class="pct">${fmtP(r.live)}</td></tr>`).join('');
+
+// ---- rest of the cell
+const parts = DATA.rest.map(p => ({...p}));
+const sumParts = parts.reduce((s, p) => s + p.bytes, 0);
+const colors = ['var(--brick)', 'var(--grey)', 'color-mix(in srgb,var(--grey) 70%,var(--panel))', 'color-mix(in srgb,var(--grey) 45%,var(--panel))', 'color-mix(in srgb,var(--grey) 25%,var(--panel))'];
+document.getElementById('split').innerHTML = parts.map((p, i) => `<i style="width:${(p.bytes / sumParts * 100).toFixed(2)}%;background:${colors[Math.min(i, colors.length - 1)]}" title="${esc(p.label)}"></i>`).join('');
+document.getElementById('splitlg').innerHTML = parts.map((p, i) => `<i style="background:${colors[Math.min(i, colors.length - 1)]}"></i><span>${esc(p.label)}</span><span>${fmtB(p.bytes)} · ${(p.bytes / sumParts * 100).toFixed(0)}%</span>`).join('');
+
+document.getElementById('restText').textContent = `One more body cell adds ${fmtKB(CELL_TOTAL)} of live memory (measured heap growth: ${fmtKB(DATA.live.retained)}). The hooks take most of it.`;
+document.getElementById('method').innerHTML = DATA.method.map(s => `<li>${s}</li>`).join('');
+document.getElementById('foot').textContent = DATA.meta.footer;
+}
+</script>
+</body>
+</html>
